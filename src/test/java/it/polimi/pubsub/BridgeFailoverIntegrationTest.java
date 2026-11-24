@@ -9,72 +9,108 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Leader a1 (cluster A) is bridged to leader b1 (cluster B). b1 crashes, B elects a new leader,
- * and a1 must find it (LEADER_LOOKUP) and bridge to it, while staying leader of its own cluster
- * even though B's term is now higher than A's.
+ * Two 3-broker clusters X and Y, bridged leader to leader. One leader crashes, its cluster elects a new
+ * leader, and the bridge must come back to the new leader while the surviving leader stays leader of
+ * its own cluster (even though the other cluster's term is now higher).
+ *
+ * Only the cluster with the lower id re-dials, so which code path runs depends on whose leader crashes:
+ * - higher-id leader crashes: the surviving lower-id leader finds the new leader via LEADER_LOOKUP;
+ * - lower-id leader crashes:  its new leader re-dials using the replicated BRIDGE_INFO entries.
  */
 public class BridgeFailoverIntegrationTest {
 
     private static final String ROOT = "data/bridgeTest";
 
-    private Broker a1, b1, b2, b3;
+    private final List<Broker> all = new ArrayList<>();
+    private List<Broker> clusterX, clusterY;
+    // One folder per test: crashed brokers of a previous test in this JVM still hold their WAL files open
+    private String dataDir;
 
     @BeforeEach
-    public void setUp() throws IOException {
-        cleanDataDirectory(ROOT);
+    public void setUp() throws Exception {
+        cleanQuietly();
+        dataDir = ROOT + "/" + System.nanoTime();
         // Leaders advertise a resolved LAN IP by default: keep everything on loopback for the test
         System.setProperty("broker.advertisedHost", "127.0.0.1");
+
+        clusterX = startCluster("x", 7190, 7180);
+        clusterY = startCluster("y", 7193, 7183);
+
+        clusterX.get(0).connectToPeer("localhost", 7193); // the bridge x1 <-> y1
+        // Let heartbeats carry each side's member list and the BRIDGE_INFO entries commit
+        Thread.sleep(4000);
     }
 
     @AfterEach
-    public void tearDown() throws IOException {
-        for (Broker b : new Broker[]{a1, b1, b2, b3}) {
-            if (b != null) b.crash();
-        }
+    public void tearDown() {
+        all.forEach(Broker::crash);
         System.clearProperty("broker.advertisedHost");
+        cleanQuietly();
+    }
+
+    private void cleanQuietly() {
         try {
             cleanDataDirectory(ROOT);
         } catch (IOException e) {
-            // crash() leaves the WAL writer open and Windows refuses to delete open files; setUp cleans next run
+            // crash() leaves the WAL writer open and Windows refuses to delete open files; a later run cleans up
         }
     }
 
     @Test
-    public void testBridgedLeaderReconnectsToNewLeaderAfterFailover() throws Exception {
-        a1 = new Broker("a1", 7190, 7180, ROOT + "/wal_a1.log", ROOT + "/off_a1");
-        b1 = new Broker("b1", 7191, 7181, ROOT + "/wal_b1.log", ROOT + "/off_b1");
-        b2 = new Broker("b2", 7192, 7182, ROOT + "/wal_b2.log", ROOT + "/off_b2");
-        b3 = new Broker("b3", 7193, 7183, ROOT + "/wal_b3.log", ROOT + "/off_b3");
-        for (Broker b : List.of(a1, b1, b2, b3)) b.run();
+    public void testSurvivorRedialsWhenHigherIdLeaderCrashes() throws Exception {
+        boolean xIsLower = clusterX.get(0).getClusterId().compareTo(clusterY.get(0).getClusterId()) < 0;
+        assertBridgeRecovers(xIsLower ? clusterY : clusterX, xIsLower ? clusterX : clusterY);
+    }
+
+    @Test
+    public void testNewLeaderRedialsWhenLowerIdLeaderCrashes() throws Exception {
+        boolean xIsLower = clusterX.get(0).getClusterId().compareTo(clusterY.get(0).getClusterId()) < 0;
+        assertBridgeRecovers(xIsLower ? clusterX : clusterY, xIsLower ? clusterY : clusterX);
+    }
+
+    private void assertBridgeRecovers(List<Broker> crashing, List<Broker> surviving) throws InterruptedException {
+        Broker survivor = surviving.get(0);
+        crashing.get(0).crash();
+
+        // Election 6-12s (sometimes more than one round) + re-dial retries every 2s
+        assertTrue(waitFor(60_000, () -> newLeader(crashing)
+                        .map(leader -> survivor.isConnectedToBroker(leader.getBrokerId()))
+                        .orElse(false)),
+                "the surviving leader should be bridged to the new leader of the other cluster");
+
+        assertEquals(BrokerRole.LEADER, survivor.getRole(), "the other cluster's higher term must not make the survivor step down");
+        assertEquals(1, survivor.getCurrentTerm(), "the survivor must not have taken the other cluster's term");
+    }
+
+    private static Optional<Broker> newLeader(List<Broker> cluster) {
+        return cluster.subList(1, cluster.size()).stream().filter(b -> b.getRole() == BrokerRole.LEADER).findFirst();
+    }
+
+    private List<Broker> startCluster(String prefix, int firstBrokerPort, int firstClientPort) throws Exception {
+        List<Broker> cluster = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            String id = prefix + (i + 1);
+            Broker b = new Broker(id, firstBrokerPort + i, firstClientPort + i, dataDir + "/wal_" + id + ".log", dataDir + "/off_" + id);
+            b.run();
+            cluster.add(b);
+            all.add(b);
+        }
         Thread.sleep(500);
 
-        a1.createCluster();
-        b1.createCluster();
+        cluster.get(0).createCluster();
         Thread.sleep(300);
-        b2.joinCluster("localhost", 7191);
-        b3.joinCluster("localhost", 7191);
+        cluster.get(1).joinCluster("localhost", firstBrokerPort);
+        cluster.get(2).joinCluster("localhost", firstBrokerPort);
         Thread.sleep(1000);
-
-        a1.connectToPeer("localhost", 7191); // the bridge
-        // Let at least one heartbeat carry cluster B's member list to a1
-        Thread.sleep(4000);
-
-        b1.crash();
-
-        // Election 6-12s (sometimes more than one round) + reconnect retries every 2s
-        assertTrue(waitFor(60_000, () ->
-                        (b2.getRole() == BrokerRole.LEADER && a1.isConnectedToBroker("b2"))
-                     || (b3.getRole() == BrokerRole.LEADER && a1.isConnectedToBroker("b3"))),
-                "a1 should be bridged to cluster B's new leader");
-
-        assertEquals(BrokerRole.LEADER, a1.getRole(), "Cluster B's higher term must not make a1 step down");
-        assertEquals(1, a1.getCurrentTerm(), "a1 must not have taken cluster B's term");
+        return cluster;
     }
 
     private static boolean waitFor(long timeoutMs, BooleanSupplier condition) throws InterruptedException {

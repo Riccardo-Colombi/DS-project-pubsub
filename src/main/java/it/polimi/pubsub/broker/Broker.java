@@ -63,7 +63,8 @@ public class Broker {
     private static final long HEARTBEAT_INTERVAL_MS         = 3000;
     private static final long CACHE_LIFETIME                = 2;
     private static final long CONNECT_TIMEOUT_MS            = 2000;
-    private static final int  BRIDGE_RECONNECT_ATTEMPTS     = 30;
+    private static final int  BRIDGE_FAST_ATTEMPTS          = 30;
+    private static final long BRIDGE_SLOW_RETRY_MS          = 30000;
 
     // Messages that needs to not be sent to other clusters
     private static final Set<MessageType> CLUSTER_ONLY_TYPES = EnumSet.of(
@@ -287,6 +288,10 @@ public class Broker {
                     }
                     break;
 
+                case BRIDGE_INFO:
+                    applyBridgeInfo((BridgeInfoMessage) msg);
+                    break;
+
                 default:
                     // This is for HEARTBEAT
                     break;
@@ -369,13 +374,58 @@ public class Broker {
     }
 
     private void rememberBridgedClusterMembers(BrokerHandler bridge, HeartbeatMessage hb) {
-        Map<String, BrokerAddress> members = bridgedClusterMembers
-                .computeIfAbsent(bridge.getRemoteClusterId(), id -> new ConcurrentHashMap<>());
+        List<BrokerAddress> seen = new ArrayList<>(hb.getClusterMembers());
+        seen.add(bridge.getAddress());
 
-        // Merge, never replace
-        members.put(bridge.getNodeId(), bridge.getAddress());
-        for (BrokerAddress member : hb.getClusterMembers()) {
-            members.put(member.getBrokerId(), member);
+        if (mergeBridgeMembers(bridge.getRemoteClusterId(), seen)) {
+            replicateBridgeInfo(bridge.getRemoteClusterId());
+        }
+    }
+
+    /**
+     * Merge, never replace: a new elected remote leader may not have marked every member yet.
+     * @return true if a member was added or its address changed (i.e. worth replicating)
+     */
+    private boolean mergeBridgeMembers(String clusterId, Collection<BrokerAddress> members) {
+        if (clusterId == null) return false;
+
+        Map<String, BrokerAddress> known = bridgedClusterMembers.computeIfAbsent(clusterId, id -> new ConcurrentHashMap<>());
+        boolean changed = false;
+        for (BrokerAddress member : members) {
+            if (member == null || member.getBrokerId() == null || member.getHost() == null) continue;
+
+            BrokerAddress previous = known.put(member.getBrokerId(), member);
+            if (previous == null || !member.getHost().equals(previous.getHost())
+                    || member.getBrokerPort() != previous.getBrokerPort()) {
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    private void applyBridgeInfo(BridgeInfoMessage info) {
+        mergeBridgeMembers(info.getBridgedClusterId(), info.getMembers());
+    }
+
+    /**
+     * Leader only: put what we know about a bridged cluster in our Raft log, so that a future leader of
+     * our cluster (or this broker after a restart, via the WAL) can re-dial it.
+     */
+    private void replicateBridgeInfo(String clusterId) {
+        stateLock.writeLock().lock();
+        try {
+            Map<String, BrokerAddress> members = bridgedClusterMembers.get(clusterId);
+            if (crashed || raftEngine.getRole() != LEADER || members == null) return;
+
+            BridgeInfoMessage info = new BridgeInfoMessage(BROKER_ID, getMessageCounter(), System.currentTimeMillis(),
+                    clusterId, List.copyOf(members.values()));
+            wal.append(info);
+            replicateToFollowers(info);
+        } catch (Exception e) {
+            ConsoleAppender.asyncMessage(String.format("[Broker %s] [ERROR] Failed to replicate bridge info for cluster %s: %s",
+                    BROKER_ID, clusterId, e.getMessage()));
+        } finally {
+            stateLock.writeLock().unlock();
         }
     }
 
@@ -431,6 +481,10 @@ public class Broker {
                 break;
             case INSTALL_SNAPSHOT_ACK:
                 raftEngine.handleInstallSnapshotAck((InstallSnapshotAckMessage) message);
+                break;
+            case BRIDGE_INFO:
+                // Leader applying its own committed entry: the info is already in memory, merge is a no-op
+                applyBridgeInfo((BridgeInfoMessage) message);
                 break;
 
             default:
@@ -568,6 +622,10 @@ public class Broker {
     }
 
     public void applyToLocalState(Message message) {
+        if (message.getType() == MessageType.BRIDGE_INFO) {
+            applyBridgeInfo((BridgeInfoMessage) message);
+            return;
+        }
         pubSubRouter.applyToLocalState(message);
     }
 
@@ -712,6 +770,12 @@ public class Broker {
 
     public void addPeerToRegistry(String brokerId, BrokerHandler handler) {
         connectionRegistry.registerBroker(brokerId, handler);
+
+        // New bridge: record it in our Raft log right away, without waiting for the first heartbeat
+        if (handler.isBridgeTo(raftEngine.getClusterId())
+                && mergeBridgeMembers(handler.getRemoteClusterId(), List.of(handler.getAddress()))) {
+            replicateBridgeInfo(handler.getRemoteClusterId());
+        }
     }
 
     /**
@@ -822,20 +886,55 @@ public class Broker {
     }
 
     /**
-     * Bridge to another cluster dropped (leader crashed or network partition).
+     * Called by Raft when this broker becomes leader (election or createCluster).
+     * Bridges belong to the cluster, not to one broker: re-dial every bridged cluster we know of
+     * (replicated BRIDGE_INFO entries, or recovered from the WAL) that we are not linked to.
+     */
+    public void onBecameLeader() {
+        for (String clusterId : bridgedClusterMembers.keySet()) {
+            if (!hasBridgeTo(clusterId)) {
+                scheduleBridgeReconnect(clusterId);
+            }
+        }
+    }
+
+    /**
+     * Exactly one side of a bridge re-dials it: the cluster with the lower id. Otherwise, when a leader
+     * changes, both its successor and the surviving remote leader would dial at once and create two links
+     * for the same broker id, which the registry cannot hold (the old one's disconnect removes the new one).
+     */
+    private boolean shouldDialBridgeTo(String remoteClusterId) {
+        String localClusterId = raftEngine.getClusterId();
+        return localClusterId != null && localClusterId.compareTo(remoteClusterId) < 0;
+    }
+
+    /**
+     * Bridge to another cluster dropped (leader crashed or network partition) or we just became leader.
      * Ask the members we know who their leader is (LEADER_LOOKUP), then bridge to it.
+     * Fast retries cover an election in the other cluster; after that it keeps retrying slowly forever,
+     * so a cluster that is down for a long time is re-bridged when it comes back.
      * Runs on the executor: connects can block, and the scheduler threads drive heartbeats/elections.
      */
     private void scheduleBridgeReconnect(String clusterId) {
+        if (crashed) {
+            return; // our own crash() is what dropped the bridge
+        }
+        if (!shouldDialBridgeTo(clusterId)) {
+            ConsoleAppender.asyncMessage(String.format("[Broker %s] Bridge to cluster %s down: waiting for it to re-dial (lower cluster id dials)",
+                    BROKER_ID, clusterId));
+            return;
+        }
+
         if (!bridgeReconnectsInProgress.add(clusterId)) {
             return; // it is already running
         }
 
         executor.submit(() -> {
             try {
-                for (int attempt = 1; attempt <= BRIDGE_RECONNECT_ATTEMPTS; attempt++) {
-                    Thread.sleep(RETRY_INTERVAL_MS);
+                for (int attempt = 1; ; attempt++) {
+                    Thread.sleep(attempt <= BRIDGE_FAST_ATTEMPTS ? RETRY_INTERVAL_MS : BRIDGE_SLOW_RETRY_MS);
 
+                    // Leadership moved: the new leader of our cluster takes over in onBecameLeader()
                     if (crashed || raftEngine.getRole() != LEADER || hasBridgeTo(clusterId)) {
                         return;
                     }
@@ -844,11 +943,14 @@ public class Broker {
                         return;
                     }
 
-                    ConsoleAppender.asyncMessage(String.format("[Broker %s] Bridge to cluster %s: leader not found yet (attempt %d/%d)",
-                            BROKER_ID, clusterId, attempt, BRIDGE_RECONNECT_ATTEMPTS));
+                    if (attempt == BRIDGE_FAST_ATTEMPTS) {
+                        ConsoleAppender.asyncMessage(String.format("[Broker %s] Bridge to cluster %s: no leader after %d attempts, retrying every %ds",
+                                BROKER_ID, clusterId, BRIDGE_FAST_ATTEMPTS, BRIDGE_SLOW_RETRY_MS / 1000));
+                    } else {
+                        ConsoleAppender.asyncMessage(String.format("[Broker %s] Bridge to cluster %s: leader not found yet (attempt %d)",
+                                BROKER_ID, clusterId, attempt));
+                    }
                 }
-                ConsoleAppender.asyncMessage(String.format("[Broker %s] [ERROR] Gave up re-bridging cluster %s after %d attempts",
-                        BROKER_ID, clusterId, BRIDGE_RECONNECT_ATTEMPTS));
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             } finally {
@@ -937,6 +1039,11 @@ public class Broker {
                     new java.util.HashSet<>(pending.getPendingSubscribers())
             ));
         }
+
+        // 3. Saves bridged clusters, so compaction does not lose them
+        bridgedClusterMembers.forEach((clusterId, members) ->
+                snapshotState.add(new BridgeInfoMessage(BROKER_ID, 0, currentTime, clusterId, List.copyOf(members.values()))));
+
         return snapshotState;
     }
 
@@ -998,6 +1105,8 @@ public class Broker {
                     if (!pdm.getPendingSubscribers().isEmpty()) {
                         ackTracker.trackDelivery(pdm.getOriginalMessage(), pdm.getPendingSubscribers());
                     }
+                } else if (msg.getType() == MessageType.BRIDGE_INFO) {
+                    applyBridgeInfo((BridgeInfoMessage) msg);
                 }
             }
 
@@ -1115,6 +1224,10 @@ public class Broker {
 
     public int getLastApplied() {
         return raftEngine.getLastApplied();
+    }
+
+    public String getClusterId() {
+        return raftEngine.getClusterId();
     }
 
     public boolean isConnectedToBroker(String brokerId) {

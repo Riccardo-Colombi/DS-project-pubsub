@@ -237,6 +237,7 @@ public class Raft {
         ConsoleAppender.asyncMessage(String.format("[Raft %s] Became LEADER for term %d",
                 BROKER_ID, currentTerm));
         broker.sendHeartbeat();
+        broker.onBecameLeader();
     }
 
     public synchronized void becomeFollower(int term, String leaderId) {
@@ -564,6 +565,7 @@ public class Raft {
         this.state = new LeaderState(broker);
         ConsoleAppender.asyncMessage(String.format("[Raft %s] Cluster created (term=%d, role=LEADER)",
                 BROKER_ID, currentTerm));
+        broker.onBecameLeader();
     }
 
     public void handleJoinClusterRequest(JoinClusterMessage msg) {
