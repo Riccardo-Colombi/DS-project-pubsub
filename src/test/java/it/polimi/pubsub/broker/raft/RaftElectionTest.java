@@ -4,6 +4,7 @@ import it.polimi.pubsub.broker.Broker;
 import it.polimi.pubsub.broker.components.BrokerHandler;
 import it.polimi.pubsub.broker.components.BrokerRole;
 import it.polimi.pubsub.broker.components.ConnectionRegistry;
+import it.polimi.pubsub.messages.brokerMessages.RedirectToLeaderMessage;
 import it.polimi.pubsub.messages.brokerMessages.RequestVoteAckMessage;
 import it.polimi.pubsub.messages.brokerMessages.RequestVoteMessage;
 import org.junit.jupiter.api.BeforeEach;
@@ -61,6 +62,23 @@ public class RaftElectionTest {
 
         assertEquals(BrokerRole.LEADER, raft.getRole());
         verify(broker, atLeastOnce()).sendHeartbeat();
+    }
+
+    @Test
+    public void testKnownLeaderRedirect() {
+        assertNull(raft.knownLeaderRedirect(), "a SOLO broker knows no leader");
+
+        raft.createCluster();
+        RedirectToLeaderMessage redirect = raft.knownLeaderRedirect();
+
+        assertNotNull(redirect);
+        assertEquals("broker1", redirect.getLeaderId());
+        assertEquals(8090, redirect.getLeaderPort());
+        assertEquals(8080, redirect.getLeaderClientPort());
+
+        raft.becomeFollower(raft.getCurrentTerm() + 1, null);
+        raft.startElection();
+        assertNull(raft.knownLeaderRedirect(), "a candidate must not point anyone at a leader");
     }
 
     @Test

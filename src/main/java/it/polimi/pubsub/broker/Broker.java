@@ -12,6 +12,7 @@ import it.polimi.pubsub.broker.states.*;
 import it.polimi.pubsub.utils.ConsoleAppender;
 
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.util.*;
@@ -61,6 +62,18 @@ public class Broker {
     private static final long HEARTBEAT_CHECK_INTERVAL_MS   = 3000;
     private static final long HEARTBEAT_INTERVAL_MS         = 3000;
     private static final long CACHE_LIFETIME                = 2;
+    private static final long CONNECT_TIMEOUT_MS            = 2000;
+    private static final int  BRIDGE_RECONNECT_ATTEMPTS     = 30;
+
+    // Messages that needs to not be sent to other clusters
+    private static final Set<MessageType> CLUSTER_ONLY_TYPES = EnumSet.of(
+            MessageType.APPEND_ENTRY, MessageType.APPEND_ENTRY_ACK, MessageType.COMMIT_ENTRY,
+            MessageType.REQUEST_VOTE, MessageType.REQUEST_VOTE_ACK,
+            MessageType.INSTALL_SNAPSHOT, MessageType.INSTALL_SNAPSHOT_ACK);
+
+    // Other cluster information
+    private final ConcurrentHashMap<String, ConcurrentHashMap<String, BrokerAddress>> bridgedClusterMembers = new ConcurrentHashMap<>();
+    private final Set<String> bridgeReconnectsInProgress = ConcurrentHashMap.newKeySet();
 
     // Added in case of high traffic scenario (in this project is not needed, but hypothetically is good)
     private final AtomicInteger messagesSinceLastCheck = new AtomicInteger(0);
@@ -153,7 +166,9 @@ public class Broker {
                 BrokerHandler handler = new BrokerHandler(conn, this, executor);
 
                 try {
-                    handler.performHandshake(BROKER_ID, BROKER_PORT);
+                    if (!handler.performHandshake(BROKER_ID, BROKER_PORT, raftEngine.getClusterId())) {
+                        continue;
+                    }
                     socket.setSoTimeout(0);
                     addPeerToRegistry(handler.getNodeId(), handler);
                     handler.start();
@@ -194,13 +209,17 @@ public class Broker {
     }
 
     public BrokerHandler connectToPeer(String brokerHost, int brokerPort) throws Exception {
-        Socket socket = new Socket(brokerHost, brokerPort);
+        Socket socket = new Socket();
+        // Bounded connect: dead or partitioned peer must not block the caller for the OS default
+        socket.connect(new InetSocketAddress(brokerHost, brokerPort), (int) CONNECT_TIMEOUT_MS);
         socket.setSoTimeout(5000);
 
         TcpConnection conn = new TcpConnection(socket);
         BrokerHandler handler = new BrokerHandler(conn, this, executor);
 
-        handler.performHandshake(BROKER_ID, BROKER_PORT);
+        if (!handler.performHandshake(BROKER_ID, BROKER_PORT, raftEngine.getClusterId())) {
+            throw new Exception("Handshake failed: peer sent LEADER_LOOKUP instead of BROKER_HELLO");
+        }
         socket.setSoTimeout(0);
         addPeerToRegistry(handler.getNodeId(), handler);
         handler.start();
@@ -283,6 +302,10 @@ public class Broker {
 
         stateLock.writeLock().lock();
         try {
+            if (handleBridgeTraffic(message)) {
+                return;
+            }
+
             if (message.getType() != MessageType.HEARTBEAT
                     && message.getType() != MessageType.APPEND_ENTRY
                     && message.getType() != MessageType.APPEND_ENTRY_ACK
@@ -312,6 +335,47 @@ public class Broker {
             if (wal.getSize() >= SNAPSHOT_SIZE_THRESHOLD_BYTES) {
                 takeSnapshot();
             }
+        }
+    }
+
+    // Keeps two bridged Raft clusters independent
+    private boolean handleBridgeTraffic(Message message) {
+        BrokerHandler peer = connectionRegistry.getBrokerHandler(message.getSenderId());
+        if (peer == null) {
+            return false; // there is no link with us
+        }
+
+        if (message.getType() == MessageType.HEARTBEAT) {
+            peer.updateRemoteClusterId(((HeartbeatMessage) message).getClusterId());
+        }
+
+        if (!peer.isBridgeTo(raftEngine.getClusterId())) {
+            return false;
+        }
+
+        if (message.getType() == MessageType.HEARTBEAT) {
+            peer.updateHeartbeat();
+            rememberBridgedClusterMembers(peer, (HeartbeatMessage) message);
+            return true;
+        }
+
+        if (CLUSTER_ONLY_TYPES.contains(message.getType())) {
+            ConsoleAppender.asyncMessage(String.format("[Broker %s] Dropped %s from bridged broker %s (cluster %s)",
+                    BROKER_ID, message.getType(), peer.getNodeId(), peer.getRemoteClusterId()));
+            return true;
+        }
+
+        return false;
+    }
+
+    private void rememberBridgedClusterMembers(BrokerHandler bridge, HeartbeatMessage hb) {
+        Map<String, BrokerAddress> members = bridgedClusterMembers
+                .computeIfAbsent(bridge.getRemoteClusterId(), id -> new ConcurrentHashMap<>());
+
+        // Merge, never replace
+        members.put(bridge.getNodeId(), bridge.getAddress());
+        for (BrokerAddress member : hb.getClusterMembers()) {
+            members.put(member.getBrokerId(), member);
         }
     }
 
@@ -410,14 +474,19 @@ public class Broker {
         if (crashed) return;
 
         boolean isLeader = raftEngine.getRole() == LEADER;
+        String clusterId = raftEngine.getClusterId();
+        List<BrokerAddress> clusterMembers = connectionRegistry.getClusterMembers().stream()
+                .map(BrokerHandler::getAddress)
+                .toList();
         HeartbeatMessage hm = new HeartbeatMessage(BROKER_ID, 0, System.currentTimeMillis(),
-                raftEngine.getCurrentTerm(), getCurrentLeaderId(), isLeader, isLeader ? CLIENT_PORT : -1);
+                raftEngine.getCurrentTerm(), getCurrentLeaderId(), isLeader, isLeader ? CLIENT_PORT : -1,
+                clusterId, clusterMembers);
 
         for (BrokerHandler handler : connectionRegistry.getConnectedBrokerHandlers()) {
             handler.send(hm);
             handler.updateHeartbeat();
 
-            if(raftEngine.getRole() == LEADER) {
+            if (isLeader && !handler.isBridgeTo(clusterId)) {
                 raftEngine.sendAppendEntriesToFollower(handler.getNodeId());
             }
         }
@@ -702,6 +771,10 @@ public class Broker {
     public void onBrokerDisconnection(String brokerId) {
         getStateLock().readLock().lock();
         try {
+            BrokerHandler lost = connectionRegistry.getBrokerHandler(brokerId);
+            String lostBridgeClusterId = (lost != null && lost.isBridgeTo(raftEngine.getClusterId()))
+                    ? lost.getRemoteClusterId() : null;
+
             if (connectionRegistry.isBrokerConnected(brokerId)) {
                 connectionRegistry.disconnectBroker(brokerId);
 
@@ -727,9 +800,114 @@ public class Broker {
                     }
                 }
             }
+
+            if (lostBridgeClusterId != null) {
+                // Retry on the lost broker
+                bridgedClusterMembers.computeIfAbsent(lostBridgeClusterId, id -> new ConcurrentHashMap<>())
+                        .putIfAbsent(brokerId, lost.getAddress());
+                scheduleBridgeReconnect(lostBridgeClusterId);
+            }
         } finally {
             stateLock.readLock().unlock();
         }
+    }
+
+    // ------------------------------------------------------------------
+    //                      Bridge reconnection
+    // ------------------------------------------------------------------
+
+    private boolean hasBridgeTo(String clusterId) {
+        return connectionRegistry.getConnectedBrokerHandlers().stream()
+                .anyMatch(h -> clusterId.equals(h.getRemoteClusterId()));
+    }
+
+    /**
+     * Bridge to another cluster dropped (leader crashed or network partition).
+     * Ask the members we know who their leader is (LEADER_LOOKUP), then bridge to it.
+     * Runs on the executor: connects can block, and the scheduler threads drive heartbeats/elections.
+     */
+    private void scheduleBridgeReconnect(String clusterId) {
+        if (!bridgeReconnectsInProgress.add(clusterId)) {
+            return; // it is already running
+        }
+
+        executor.submit(() -> {
+            try {
+                for (int attempt = 1; attempt <= BRIDGE_RECONNECT_ATTEMPTS; attempt++) {
+                    Thread.sleep(RETRY_INTERVAL_MS);
+
+                    if (crashed || raftEngine.getRole() != LEADER || hasBridgeTo(clusterId)) {
+                        return;
+                    }
+
+                    if (tryReconnectBridge(clusterId)) {
+                        return;
+                    }
+
+                    ConsoleAppender.asyncMessage(String.format("[Broker %s] Bridge to cluster %s: leader not found yet (attempt %d/%d)",
+                            BROKER_ID, clusterId, attempt, BRIDGE_RECONNECT_ATTEMPTS));
+                }
+                ConsoleAppender.asyncMessage(String.format("[Broker %s] [ERROR] Gave up re-bridging cluster %s after %d attempts",
+                        BROKER_ID, clusterId, BRIDGE_RECONNECT_ATTEMPTS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                bridgeReconnectsInProgress.remove(clusterId);
+            }
+        });
+    }
+
+    private boolean tryReconnectBridge(String clusterId) {
+        Map<String, BrokerAddress> members = bridgedClusterMembers.getOrDefault(clusterId, new ConcurrentHashMap<>());
+
+        for (BrokerAddress member : members.values()) {
+            RedirectToLeaderMessage leader = lookupLeader(member, clusterId);
+            if (leader == null) {
+                continue; // unreachable, wrong cluster, or still electing
+            }
+
+            // ask for next member
+            try {
+                BrokerHandler handler = connectToPeer(leader.getLeaderHost(), leader.getLeaderPort());
+                ConsoleAppender.asyncMessage(String.format("[Broker %s] Bridge to cluster %s re-established with new leader %s",
+                        BROKER_ID, clusterId, handler.getNodeId()));
+                return true;
+            } catch (Exception e) {
+                // The answer may still name the dead leader (election not over yet)
+                ConsoleAppender.asyncMessage(String.format("[Broker %s] Leader %s of cluster %s not reachable at %s:%d (%s)",
+                        BROKER_ID, leader.getLeaderId(), clusterId, leader.getLeaderHost(), leader.getLeaderPort(), e.getMessage()));
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * One-shot query on a throw-away socket: read the member's BROKER_HELLO, send LEADER_LOOKUP instead of
+     * our own hello, read the REDIRECT_TO_LEADER. The member never registers us, so no subscriptions are
+     * exchanged with a follower that would drop them.
+     */
+    private RedirectToLeaderMessage lookupLeader(BrokerAddress member, String expectedClusterId) {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(member.getHost(), member.getBrokerPort()), (int) CONNECT_TIMEOUT_MS);
+            socket.setSoTimeout(5000);
+            TcpConnection conn = new TcpConnection(socket);
+
+            Message hello = conn.receive();
+            if (!(hello instanceof BrokerHelloMessage memberHello) || !expectedClusterId.equals(memberHello.getClusterId())) {
+                return null; // that address now belongs to someone else
+            }
+
+            conn.send(new LeaderLookupMessage(BROKER_ID, getMessageCounter(), System.currentTimeMillis()));
+            Message reply = conn.receive(); // null = member closed without an answer (no live leader known)
+            return reply instanceof RedirectToLeaderMessage redirect ? redirect : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public RedirectToLeaderMessage knownLeaderRedirect() {
+        return raftEngine.knownLeaderRedirect();
     }
 
     // ------------------------------------------------------------------
@@ -937,6 +1115,10 @@ public class Broker {
 
     public int getLastApplied() {
         return raftEngine.getLastApplied();
+    }
+
+    public boolean isConnectedToBroker(String brokerId) {
+        return connectionRegistry.isBrokerConnected(brokerId);
     }
 
     public boolean isSubscribed(String clientId, String topic) {

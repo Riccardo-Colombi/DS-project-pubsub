@@ -32,7 +32,8 @@ import it.polimi.pubsub.messages.brokerMessages.*;
         @JsonSubTypes.Type(value = RequestVoteAckMessage.class, name = "REQUEST_VOTE_ACK"),
         @JsonSubTypes.Type(value = PendingDeliveryMessage.class, name = "SNAPSHOT_PENDING_DELIVERY"),
         @JsonSubTypes.Type(value = InstallSnapshotMessage.class, name = "INSTALL_SNAPSHOT"),
-        @JsonSubTypes.Type(value = InstallSnapshotAckMessage.class, name = "INSTALL_SNAPSHOT_ACK")
+        @JsonSubTypes.Type(value = InstallSnapshotAckMessage.class, name = "INSTALL_SNAPSHOT_ACK"),
+        @JsonSubTypes.Type(value = LeaderLookupMessage.class, name = "LEADER_LOOKUP")
 })
 
 public abstract class Message {

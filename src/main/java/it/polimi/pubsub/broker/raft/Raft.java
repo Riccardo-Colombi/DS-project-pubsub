@@ -601,6 +601,7 @@ public class Raft {
         List<BrokerAddress> peers = connectionRegistry.getConnectedBrokerHandlers()
                 .stream()
                 .filter(h -> !h.getNodeId().equals(requesterId))
+                .filter(h -> !h.isBridgeTo(clusterId)) // do not include remote cluster's brokers
                 .map(h -> new BrokerAddress(h.getNodeId(), h.getRemoteHost(), h.getRemoteBrokerPort()))
                 .collect(java.util.stream.Collectors.toList());
 
@@ -691,6 +692,26 @@ public class Raft {
         followerMatchIndex.clear();
         lastLeaderHeartbeatMs = System.currentTimeMillis();
         state = new SoloState(broker);
+    }
+
+    /**
+     * Answer to a LEADER_LOOKUP.
+     * Null when no live leader is known: we are SOLO/CANDIDATE, or a FOLLOWER
+     * whose leader has been silent for longer than the election timeout (it is probably the one that died).
+     */
+    public synchronized RedirectToLeaderMessage knownLeaderRedirect() {
+        boolean leaderAlive = state.getRole() == BrokerRole.LEADER
+                || (state.getRole() == BrokerRole.FOLLOWER
+                    && currentLeaderId != null
+                    && System.currentTimeMillis() - lastLeaderHeartbeatMs <= electionTimeoutMs);
+
+        if (!leaderAlive || leaderHost == null || leaderPort <= 0) {
+            return null;
+        }
+
+        long seq = broker.getMessageCounter();
+        return new RedirectToLeaderMessage(BROKER_ID, seq, System.currentTimeMillis(),
+                currentLeaderId, leaderHost, leaderPort, leaderClientPort);
     }
 
     // Getters
