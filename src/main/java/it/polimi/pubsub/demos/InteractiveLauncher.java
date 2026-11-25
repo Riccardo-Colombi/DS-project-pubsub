@@ -1,6 +1,7 @@
 package it.polimi.pubsub.demos;
 
 import it.polimi.pubsub.broker.Broker;
+import it.polimi.pubsub.broker.components.BrokerRole;
 import it.polimi.pubsub.client.Client;
 import it.polimi.pubsub.utils.ConsoleAppender;
 
@@ -74,6 +75,11 @@ public class InteractiveLauncher {
                 String[] parts = cmd.split(" ");
                 broker.joinCluster(parts[1], Integer.parseInt(parts[2]));
             } else if (cmd.startsWith("bridge")) {
+                // Checked here, not in connectToPeer: joins, Raft peers and bridge re-dials use it too
+                if (broker.getRole() != BrokerRole.LEADER) {
+                    ConsoleAppender.asyncMessage(String.format("[Launcher] Bridge refused: only the leader can bridge (this broker is %s)", broker.getRole()));
+                    continue;
+                }
                 String[] parts = cmd.split(" ");
                 broker.connectToPeer(parts[1], Integer.parseInt(parts[2]));
                 ConsoleAppender.asyncMessage(String.format("[Launcher] Bridge established with %s:%s", parts[1], parts[2]));
