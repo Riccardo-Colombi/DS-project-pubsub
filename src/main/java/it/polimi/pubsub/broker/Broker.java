@@ -170,6 +170,10 @@ public class Broker {
                     if (!handler.performHandshake(BROKER_ID, BROKER_PORT, raftEngine.getClusterId())) {
                         continue;
                     }
+                    if (handler.isBridgeTo(raftEngine.getClusterId()) && raftEngine.getRole() != LEADER) {
+                        redirectBridgeToLeader(handler, conn);
+                        continue;
+                    }
                     socket.setSoTimeout(0);
                     addPeerToRegistry(handler.getNodeId(), handler);
                     handler.start();
@@ -187,6 +191,30 @@ public class Broker {
             ConsoleAppender.asyncMessage(String.format("[Broker %s] [ERROR] TcpServer error: %s",
                     BROKER_ID, e.getMessage()));
         }
+    }
+
+    /**
+     * Bridges are leader-to-leader: a non-leader that receives one from another cluster answers with
+     * REDIRECT_TO_LEADER and closes, without registering the dialer or exchanging subscriptions.
+     * The dialing leader then moves to our leader in handleRedirectToLeader().
+     * With no live leader known (election running) it just closes, and the dialer's re-dial loop retries.
+     */
+    private void redirectBridgeToLeader(BrokerHandler handler, TcpConnection conn) throws Exception {
+        RedirectToLeaderMessage redirect = raftEngine.knownLeaderRedirect();
+        if (redirect == null) {
+            conn.close();
+        } else {
+            conn.send(redirect);
+            // Don't close right away: the dialer is still writing its subscriptions to us, and a reset socket
+            // could kill its reader before it processes the redirect. It disconnects itself once redirected.
+            scheduler.schedule(() -> {
+                try { conn.close(); } catch (IOException ignored) { }
+            }, ACK_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        }
+
+        ConsoleAppender.asyncMessage(String.format("[Broker %s] Bridge from %s (cluster %s) refused: not the leader, redirected to %s",
+                BROKER_ID, handler.getNodeId(), handler.getRemoteClusterId(),
+                redirect != null ? redirect.getLeaderId() : "nobody (no leader known)"));
     }
 
     private void attemptClusterRejoin() {
@@ -865,7 +893,8 @@ public class Broker {
                 }
             }
 
-            if (lostBridgeClusterId != null) {
+            // Skip if another link to that cluster is up, e.g. we were just redirected from its follower to its leader
+            if (lostBridgeClusterId != null && !hasBridgeTo(lostBridgeClusterId)) {
                 // Retry on the lost broker
                 bridgedClusterMembers.computeIfAbsent(lostBridgeClusterId, id -> new ConcurrentHashMap<>())
                         .putIfAbsent(brokerId, lost.getAddress());
@@ -1180,7 +1209,9 @@ public class Broker {
 
                 // Deleting connection to old leader of the cluster
                 BrokerHandler handler = this.connectionRegistry.getBrokerHandler(msg.getSenderId());
-                handler.forceDisconnect();
+                if (handler != null) {
+                    handler.forceDisconnect();
+                }
 
             } catch (Exception e){
                 ConsoleAppender.asyncMessage(String.format("[Broker %s] Error while redirecting to leader at %s:%d",

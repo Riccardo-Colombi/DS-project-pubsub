@@ -43,7 +43,9 @@ public class BridgeFailoverIntegrationTest {
 
         clusterX = startCluster("x", 7190, 7180);
         clusterY = startCluster("y", 7193, 7183);
+    }
 
+    private void bridgeLeaders() throws Exception {
         clusterX.get(0).connectToPeer("localhost", 7193); // the bridge x1 <-> y1
         // Let heartbeats carry each side's member list and the BRIDGE_INFO entries commit
         Thread.sleep(4000);
@@ -65,13 +67,29 @@ public class BridgeFailoverIntegrationTest {
     }
 
     @Test
+    public void testBridgeToFollowerIsRedirectedToLeader() throws Exception {
+        Broker x1 = clusterX.get(0), y1 = clusterY.get(0), y2 = clusterY.get(1);
+
+        x1.connectToPeer("localhost", 7194); // y2, a follower of Y
+
+        assertTrue(waitFor(10_000, () -> x1.isConnectedToBroker("y1") && !x1.isConnectedToBroker("y2")),
+                "x1 should end up bridged to Y's leader y1, not to the follower y2");
+        assertFalse(y2.isConnectedToBroker("x1"), "the follower must not register the bridge");
+        assertTrue(y1.isConnectedToBroker("x1"));
+        assertEquals(BrokerRole.LEADER, x1.getRole());
+        assertEquals(BrokerRole.FOLLOWER, y2.getRole());
+    }
+
+    @Test
     public void testSurvivorRedialsWhenHigherIdLeaderCrashes() throws Exception {
+        bridgeLeaders();
         boolean xIsLower = clusterX.get(0).getClusterId().compareTo(clusterY.get(0).getClusterId()) < 0;
         assertBridgeRecovers(xIsLower ? clusterY : clusterX, xIsLower ? clusterX : clusterY);
     }
 
     @Test
     public void testNewLeaderRedialsWhenLowerIdLeaderCrashes() throws Exception {
+        bridgeLeaders();
         boolean xIsLower = clusterX.get(0).getClusterId().compareTo(clusterY.get(0).getClusterId()) < 0;
         assertBridgeRecovers(xIsLower ? clusterX : clusterY, xIsLower ? clusterY : clusterX);
     }
