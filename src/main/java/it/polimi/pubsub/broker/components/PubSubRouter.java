@@ -30,6 +30,9 @@ public class PubSubRouter {
             .expireAfterWrite(2, TimeUnit.MINUTES)
             .build();
 
+    // topic & token of the latest delayed BROKER_UNSUBSCRIBE
+    private final Map<String, Long> pendingRouteRemovals = new java.util.concurrent.ConcurrentHashMap<>();
+
     public PubSubRouter(String brokerId, Broker broker,
                         TopicSubscribersTable topicSubscribersTable,
                         OfflineMessageStore offlineStore,
@@ -52,6 +55,7 @@ public class PubSubRouter {
         boolean newMessage = messageCache.asMap().putIfAbsent(subscribeMessageId, true) == null;
 
         if (newMessage) {
+            topicSubscribersTable.clearUnsubscribe(msg.getTopic(), clientId);
 
             // Pass durable flag through to the table
             boolean newTopicOfInterest = topicSubscribersTable.addClientSubscription(msg.getTopic(), clientId, msg.isDurable());
@@ -108,17 +112,45 @@ public class PubSubRouter {
         boolean newMessage = messageCache.asMap().putIfAbsent(unsubscribeMessageId, true) == null;
 
         if (newMessage) {
-            String topic = msg.getTopic();
-
-            boolean removedTopicOfInterest = topicSubscribersTable.removeClientSubscription(topic, clientId);
+            boolean removedTopicOfInterest = removeSubscriptionKeepingGrace(msg);
 
             if (removedTopicOfInterest) {
-                forwardUnsubscribeMessage(topic, BROKER_ID, null);
+                forwardUnsubscribeAfterGrace(msg.getTopic());
             }
         }
 
         // send acknowledgement to the client
         broker.sendAck(clientId, msg.getMessageId());
+    }
+
+    /** Removes the subscription and, if the client had one, remembers when it unsubscribed (grace window). */
+    private boolean removeSubscriptionKeepingGrace(UnsubscribeMessage msg) {
+        String topic = msg.getTopic();
+        String clientId = msg.getSenderId();
+        // A client that was never subscribed must not receive older messages through the grace window
+        boolean wasSubscribed = topicSubscribersTable.getInterestedClients(topic).contains(clientId);
+
+        boolean removedTopicOfInterest = topicSubscribersTable.removeClientSubscription(topic, clientId);
+        if (wasSubscribed) {
+            topicSubscribersTable.recordUnsubscribe(topic, clientId, msg.getTimestamp());
+        }
+        return removedTopicOfInterest;
+    }
+
+    /**
+     * The last local subscriber left: other brokers stop routing the topic here only after the grace window,
+     * so a message published before the unsubscribe and still stuck elsewhere can still reach us.
+     * Only the latest unsubscribe of a topic sends it; a re-subscribe in the meantime cancels it.
+     */
+    private void forwardUnsubscribeAfterGrace(String topic) {
+        long token = broker.getMessageCounter();
+        pendingRouteRemovals.put(topic, token);
+
+        broker.runLaterAsLeader(() -> {
+            if (pendingRouteRemovals.remove(topic, token) && topicSubscribersTable.getInterestedClients(topic).isEmpty()) {
+                forwardUnsubscribeMessage(topic, BROKER_ID, null);
+            }
+        }, UnsubscribeMessage.GRACE_WINDOW_MS);
     }
 
     public void handleBrokerUnsubscribe(BrokerUnsubscribeMessage msg) {
@@ -221,10 +253,22 @@ public class PubSubRouter {
             }
         }
 
+        Set<String> onlineClients = new HashSet<>();
+
+        // Clients that unsubscribed after this message was published, within the grace window. Only if still
+        // connected: they are no longer subscribers, so nothing is buffered for them.
+        for (String clientId : topicSubscribersTable.getClientsInGrace(topic, msg.getTimestamp())) {
+            ClientHandler handler = connectionRegistry.getClientHandler(clientId);
+            if (handler != null) {
+                ConsoleAppender.asyncMessage(String.format("[PubSubRouter] Delivering %s to %s: published before it unsubscribed from %s",
+                        msg.getMessageId(), clientId, topic));
+                onlineClients.add(clientId);
+                handler.send(msg);
+            }
+        }
+
         // Forward to local clients
         if (!interestedClients.isEmpty()) {
-            Set<String> onlineClients = new HashSet<>();
-
             for (String clientId : interestedClients) {
                 ClientHandler handler = connectionRegistry.getClientHandler(clientId);
 
@@ -245,11 +289,11 @@ public class PubSubRouter {
                 }
                 // Non-durable offline client: message is dropped (original behavior)
             }
+        }
 
-            // Track only online clients, because they are the only one that received the message.
-            if (!onlineClients.isEmpty()) {
-                ackTracker.trackDelivery(msg, onlineClients);
-            }
+        // Track only online clients, because they are the only one that received the message.
+        if (!onlineClients.isEmpty()) {
+            ackTracker.trackDelivery(msg, onlineClients);
         }
     }
 
@@ -307,11 +351,12 @@ public class PubSubRouter {
         switch (message.getType()) {
             case SUBSCRIBE:
                 SubscribeMessage subMsg = (SubscribeMessage) message;
+                topicSubscribersTable.clearUnsubscribe(subMsg.getTopic(), subMsg.getSenderId());
                 topicSubscribersTable.addClientSubscription(subMsg.getTopic(), subMsg.getSenderId(), subMsg.isDurable());
                 break;
             case UNSUBSCRIBE:
-                UnsubscribeMessage unsubMsg = (UnsubscribeMessage) message;
-                topicSubscribersTable.removeClientSubscription(unsubMsg.getTopic(), unsubMsg.getSenderId());
+                // Same grace record as the leader, so a new leader still honours it after a failover
+                removeSubscriptionKeepingGrace((UnsubscribeMessage) message);
                 break;
             default:
                 break;

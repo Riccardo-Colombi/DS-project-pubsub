@@ -1,5 +1,7 @@
 package it.polimi.pubsub.broker.components;
 
+import it.polimi.pubsub.messages.UnsubscribeMessage;
+
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -28,9 +30,40 @@ public class TopicSubscribersTable {
     // and so we know which subscriptions to preserve on disconnection.
     private final ConcurrentHashMap<String, Set<String>> durableSubscriptions;
 
+    // For UnsubscribeMessage.GRACE_WINDOW_MS so a message published before the unsubscribe but still in flight can be delivered
+    private final ConcurrentHashMap<String, ConcurrentHashMap<String, Long>> recentUnsubscribes;
+
     public TopicSubscribersTable() {
         this.topicSubscribers = new ConcurrentHashMap<>();
         this.durableSubscriptions = new ConcurrentHashMap<>();
+        this.recentUnsubscribes = new ConcurrentHashMap<>();
+    }
+
+    public void recordUnsubscribe(String topic, String clientId, long unsubscribeTimestamp) {
+        recentUnsubscribes.computeIfAbsent(topic, t -> new ConcurrentHashMap<>()).put(clientId, unsubscribeTimestamp);
+    }
+
+    public void clearUnsubscribe(String topic, String clientId) {
+        recentUnsubscribes.computeIfPresent(topic, (t, clients) -> {
+            clients.remove(clientId);
+            return clients.isEmpty() ? null : clients;
+        });
+    }
+
+    // Clients that unsubscribed from the topic but should still get a publish with this timestamp
+    public Set<String> getClientsInGrace(String topic, long publishTimestamp) {
+        long now = System.currentTimeMillis();
+        Set<String> result = new java.util.HashSet<>();
+
+        recentUnsubscribes.computeIfPresent(topic, (t, clients) -> {
+            clients.values().removeIf(unsubscribedAt -> UnsubscribeMessage.graceExpired(unsubscribedAt, now));
+            clients.forEach((clientId, unsubscribedAt) -> {
+                if (UnsubscribeMessage.deliverableAfterUnsubscribe(publishTimestamp, unsubscribedAt, now))
+                    result.add(clientId);
+            });
+            return clients.isEmpty() ? null : clients;
+        });
+        return result;
     }
 
     // ------------------------------------------------------------------
@@ -300,5 +333,6 @@ public class TopicSubscribersTable {
     public void clear() {
         topicSubscribers.clear();
         durableSubscriptions.clear();
+        recentUnsubscribes.clear();
     }
 }

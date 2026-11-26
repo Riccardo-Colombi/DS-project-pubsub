@@ -12,6 +12,8 @@ import org.mockito.Mockito;
 import java.util.List;
 import java.util.Set;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
 public class PubSubRouterTest {
 
     private Broker mockBroker;
@@ -61,6 +63,54 @@ public class PubSubRouterTest {
         router.handleUnsubscribe(msg);
 
         Mockito.verify(mockTable, Mockito.times(1)).removeClientSubscription("TopicA", "client1");
+    }
+
+    @Test
+    public void testPublishOlderThanUnsubscribeIsStillDelivered() {
+        TopicSubscribersTable table = new TopicSubscribersTable();
+        PubSubRouter router = new PubSubRouter("broker1", mockBroker, table, mockStore, mockRegistry, mockTracker);
+        ClientHandler handler = Mockito.mock(ClientHandler.class);
+        Mockito.when(mockRegistry.getClientHandler("client1")).thenReturn(handler);
+
+        long now = System.currentTimeMillis();
+        PublishMessage stuck = new PublishMessage("pub1", 1, now - 2000, "TopicA", "old".getBytes());
+        PublishMessage after = new PublishMessage("pub1", 2, now, "TopicA", "new".getBytes());
+
+        table.addClientSubscription("TopicA", "client1");
+        router.handleUnsubscribe(new UnsubscribeMessage("client1", 1, now - 1000, "TopicA"));
+        router.handlePublish(stuck);
+        router.handlePublish(after);
+
+        Mockito.verify(handler).send(stuck);
+        Mockito.verify(handler, Mockito.never()).send(after);
+        // The route from other brokers is removed only after the grace window
+        Mockito.verify(mockBroker).runLaterAsLeader(Mockito.any(), Mockito.eq(UnsubscribeMessage.GRACE_WINDOW_MS));
+    }
+
+    @Test
+    public void testUnsubscribeWithoutSubscriptionGivesNoGrace() {
+        TopicSubscribersTable table = new TopicSubscribersTable();
+        PubSubRouter router = new PubSubRouter("broker1", mockBroker, table, mockStore, mockRegistry, mockTracker);
+        ClientHandler handler = Mockito.mock(ClientHandler.class);
+        Mockito.when(mockRegistry.getClientHandler("client1")).thenReturn(handler);
+
+        long now = System.currentTimeMillis();
+        router.handleUnsubscribe(new UnsubscribeMessage("client1", 1, now, "TopicA"));
+        router.handlePublish(new PublishMessage("pub1", 1, now - 2000, "TopicA", "old".getBytes()));
+
+        Mockito.verify(handler, Mockito.never()).send(Mockito.any());
+    }
+
+    @Test
+    public void testGraceWindowExpiresAndResubscribeClearsIt() {
+        TopicSubscribersTable table = new TopicSubscribersTable();
+        long now = System.currentTimeMillis();
+
+        table.recordUnsubscribe("TopicA", "old", now - UnsubscribeMessage.GRACE_WINDOW_MS - 1000);
+        table.recordUnsubscribe("TopicA", "back", now);
+        table.clearUnsubscribe("TopicA", "back");
+
+        assertEquals(Set.of(), table.getClientsInGrace("TopicA", now - 60_000));
     }
 
     @Test

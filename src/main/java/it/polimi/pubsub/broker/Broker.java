@@ -694,6 +694,21 @@ public class Broker {
         return brokerCounter.incrementAndGet();
     }
 
+    /** Runs a routing task later, under the state lock, only if this broker still routes (leader or solo) and is up. */
+    public void runLaterAsLeader(Runnable task, long delayMs) {
+        scheduler.schedule(() -> {
+            stateLock.writeLock().lock();
+            try {
+                BrokerRole role = raftEngine.getRole();
+                if (!crashed && (role == LEADER || role == BrokerRole.SOLO)) task.run();
+            } catch (Exception e) {
+                ConsoleAppender.asyncMessage(String.format("[Broker %s] [ERROR] Delayed task failed: %s", BROKER_ID, e.getMessage()));
+            } finally {
+                stateLock.writeLock().unlock();
+            }
+        }, delayMs, TimeUnit.MILLISECONDS);
+    }
+
     // ------------------------------------------------------------------
     // ACK helpers
     // ------------------------------------------------------------------

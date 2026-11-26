@@ -51,7 +51,7 @@ public class Client implements Publisher, Subscriber {
     private final Set<String> durableTopics = ConcurrentHashMap.newKeySet();
     // Topics we unsubscribed from (and haven't re-subscribed to): publishes for them still in flight are dropped.
     // Not "topics we subscribed to", so a restarted client still gets its durable backlog before re-subscribing.
-    private final Set<String> unsubscribedTopics = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<String, Long> unsubscribedTopics = new ConcurrentHashMap<>();
 
     private TcpConnection            connection;
     private ExecutorService          executor;
@@ -326,8 +326,9 @@ public class Client implements Publisher, Subscriber {
                 || (pending.getMessage() instanceof UnsubscribeMessage unsub && unsub.getTopic().equals(topic)));
     }
 
-    boolean acceptsPublish(String topic) {
-        return !unsubscribedTopics.contains(topic);
+    boolean acceptsPublish(String topic, long publishTimestamp) {
+        Long unsubscribedAt = unsubscribedTopics.get(topic); // returns unsubscribe timestamp
+        return unsubscribedAt == null || UnsubscribeMessage.deliverableAfterUnsubscribe(publishTimestamp, unsubscribedAt, System.currentTimeMillis());
     }
 
     // ------------------------------------------------------------------
@@ -367,7 +368,7 @@ public class Client implements Publisher, Subscriber {
     }
 
     private void handleIncomingPublish(PublishMessage msg) throws Exception {
-        if (acceptsPublish(msg.getTopic())) {
+        if (acceptsPublish(msg.getTopic(), msg.getTimestamp())) {
             ConsoleAppender.asyncMessage(String.format("[Client %s] [Topic: %s] %s",
                     clientId, msg.getTopic(), new String(msg.getPayload())));
         } else {
@@ -450,11 +451,11 @@ public class Client implements Publisher, Subscriber {
     @Override
     public void unsubscribe(String topic) {
         durableTopics.remove(topic); // stop re-subscribing on future reconnects
-        unsubscribedTopics.add(topic);
         dropPendingSubscriptionChanges(topic);
         long seqNum = sequenceCounter.incrementAndGet();
         UnsubscribeMessage msg = new UnsubscribeMessage(clientId, seqNum,
                 System.currentTimeMillis(), topic);
+        unsubscribedTopics.put(topic, msg.getTimestamp());
         enqueue(msg);
         pendingMessages.put(msg.getMessageId(), new ClientPendingMessage(msg, currentHost));
     }

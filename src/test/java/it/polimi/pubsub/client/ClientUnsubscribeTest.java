@@ -59,16 +59,19 @@ public class ClientUnsubscribeTest {
     }
 
     @Test
-    public void testPublishIsIgnoredOnlyAfterUnsubscribe() {
+    public void testPublishAfterUnsubscribeIsIgnoredButOlderOneIsShown() {
         Client client = new Client("test-client", "localhost", 8079); // never connected
-        assertTrue(client.acceptsPublish("A"), "a topic never unsubscribed is accepted (e.g. durable backlog after restart)");
+        long publishedBefore = System.currentTimeMillis() - 2000;
+        assertTrue(client.acceptsPublish("A", System.currentTimeMillis()),
+                "a topic never unsubscribed is accepted (e.g. durable backlog after restart)");
 
         client.subscribe("A");
         client.unsubscribe("A");
-        assertFalse(client.acceptsPublish("A"));
+        assertTrue(client.acceptsPublish("A", publishedBefore), "published before the unsubscribe: still shown");
+        assertFalse(client.acceptsPublish("A", System.currentTimeMillis()), "published after (or within the clock margin): ignored");
 
         client.subscribe("A");
-        assertTrue(client.acceptsPublish("A"));
+        assertTrue(client.acceptsPublish("A", System.currentTimeMillis()));
     }
 
     @Test
