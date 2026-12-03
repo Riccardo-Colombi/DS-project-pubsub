@@ -21,8 +21,10 @@
 [Architecture](#architecture) ·
 [Raft](#raft-leader-election-and-replication) ·
 [Durability](#durability-and-delivery-guarantees) ·
+[Bridges](#connecting-clusters-with-bridges) ·
 [Quick start](#quick-start) ·
 [Chaos testing](#chaos-testing-with-tc-netem) ·
+[Tests](#automated-tests) ·
 [Known limits](#known-limits-and-roadmap) ·
 [Contributing](#contributing) ·
 [Authors](#authors) ·
@@ -46,6 +48,8 @@ Multiple brokers form a **Raft cluster**: a leader receives client operations (`
 | 🔔 **Durable subscriptions** | The subscriber can go offline: messages are buffered to disk and delivered upon reconnection. |
 | ♻️ **Deduplication** | Caffeine cache (10,000 entries, 2 min TTL) to ignore duplicates caused by retries. |
 | 🧭 **Leader redirect** | A follower responds with `REDIRECT_TO_LEADER`; the client automatically moves. |
+| 🌉 **Cluster bridges** | Two independent Raft clusters can exchange messages; the bridge reconnects to the new leader after a failover. |
+| ⏱️ **Unsubscribe grace window** | A message published before an unsubscribe but delayed on the way can still be delivered for 30s. |
 | 🧪 **Fault injection** | Built-in `crash()` / `resurrect()` + network testing with `tc netem` on Docker. |
 
 ---
@@ -166,7 +170,7 @@ stateDiagram-v2
 4. **Recovery.** Once the network is restored, the old leader receives an `APPEND_ENTRY` with a higher term, **steps down**, aligns with the new leader's log, and if too far behind, receives an `INSTALL_SNAPSHOT`.
 
 > [!NOTE]
-> Step 4 requires that **`LeaderState` also handles `APPEND_ENTRY`** (delegating to `Raft.handleAppendEntry`, which already contains the step-down logic). Without that `case`, the message ends up in `dispatchMessage` and gets discarded: the old leader remains a "zombie" and triggers chain elections. See [Known limits](#known-limits-and-roadmap).
+> Heartbeats separate *"this connection is alive"* from *"I am the leader"* (`leaderHeartbeat` flag). `LeaderState` handles `APPEND_ENTRY`, so an old leader steps down when it meets a higher term.
 
 ### Protocol messages
 
@@ -174,6 +178,7 @@ stateDiagram-v2
 |---|---|
 | **Client ↔ Broker** | `PUBLISH`, `SUBSCRIBE` (`durable` flag), `UNSUBSCRIBE`, `ACK`, `HEARTBEAT`, `REDIRECT_TO_LEADER` |
 | **Broker-to-Broker Routing** | `BROKER_PUBLISH`, `BROKER_SUBSCRIBE`, `BROKER_UNSUBSCRIBE`, `BROKER_HELLO` |
+| **Cluster bridges** | `LEADER_LOOKUP` (finds the other cluster's leader), `BRIDGE_INFO` (replicates the known members of the other cluster) |
 | **Raft** | `REQUEST_VOTE`, `REQUEST_VOTE_ACK`, `APPEND_ENTRY`, `APPEND_ENTRY_ACK`, `COMMIT_ENTRY`, `INSTALL_SNAPSHOT`, `INSTALL_SNAPSHOT_ACK` |
 | **Membership** | `JOIN_CLUSTER`, `JOIN_CLUSTER_ACK` |
 | **Internal (WAL/snapshot)** | `SNAPSHOT_PENDING_DELIVERY` |
@@ -198,11 +203,32 @@ flowchart LR
 The same pattern applies on the client side: `publish`, `subscribe`, and `unsubscribe` are placed into `pendingMessages` and resent until the broker responds with an `ACK`.
 **At-least-once means possible duplicates**: the deduplication cache filters them between brokers, but client applications should still be idempotent.
 
+Retries are sent in their original order. A new subscribe or unsubscribe replaces any older pending one for the same topic, so a late `SUBSCRIBE` retry cannot undo an `UNSUBSCRIBE`.
+
+### Unsubscribe grace window
+
+A message can be published **before** a client unsubscribes but reach its broker **after**. Brokers and clients use the same rule. The message is still delivered only if:
+
+- it was published **more than 500 ms before** the unsubscribe (a safety margin for clock differences), and
+- it arrives **within 30s** of the unsubscribe.
+
+| Situation | Result |
+|---|---|
+| Published 2s before the unsubscribe, arrives 5s after it | Delivered |
+| Published 2s before the unsubscribe, arrives 40s after it | Dropped |
+| Published 0.2s before the unsubscribe, arrives after it | Dropped (inside the safety margin) |
+| Published after the unsubscribe | Dropped |
+
+- The client must still be connected: these messages are not saved for offline clients.
+- Unsubscribe times are kept on followers and rebuilt from the WAL, so the rule survives a leader change or a restart. Subscribing again clears them.
+- When the last local subscriber leaves, other brokers keep sending that topic for 30s, so delayed messages can still arrive.
+
 ### Write-Ahead Log and Snapshot
 
 - Every "state-changing" message is appended to the WAL (with a `flush`) **before** being processed; heartbeats and Raft traffic are excluded.
-- On restart, `recoverState()` reads the WAL and rebuilds subscriptions, durable flags, and pending messages awaiting an ACK.
-- When it exceeds **5 MB**, the broker writes an **atomic snapshot** (`.tmp` + `ATOMIC_MOVE`) containing the subscriptions and `PendingDeliveryMessage`s, saves the `RaftMetadata`, and clears log payloads from RAM.
+- On restart, `recoverState()` reads the WAL and rebuilds subscriptions, durable flags, broker routes, known bridges, recent unsubscribe times, and pending messages awaiting an ACK.
+- When it exceeds **5 MB**, the broker writes an **atomic snapshot** (`.tmp` + `ATOMIC_MOVE`) containing the subscriptions, the known bridges and `PendingDeliveryMessage`s, saves the `RaftMetadata`, and clears log payloads from RAM.
+- `crash()` closes the WAL: later writes fail instead of being saved. `resurrect()` reopens it without losing its content.
 - A corrupted log line (e.g., crash mid-write) is skipped and does not block recovery.
 - `RaftMetadata` persists `currentTerm` and `votedFor`: without this, a restarted node might vote twice in the same term.
 
@@ -231,6 +257,39 @@ A **non-durable** subscription is removed upon disconnection, and any missed mes
 
 ---
 
+## Connecting clusters with bridges
+
+A **bridge** connects the leaders of two different Raft clusters. It carries only pub/sub traffic: each cluster keeps its own leader, term and log.
+
+```mermaid
+flowchart LR
+    subgraph A["Cluster A"]
+        A1["LEADER"]
+        A2["FOLLOWER"]
+        A3["FOLLOWER"]
+        A1 --- A2
+        A1 --- A3
+    end
+    subgraph B["Cluster B"]
+        B1["LEADER"]
+        B2["FOLLOWER"]
+        B3["FOLLOWER"]
+        B1 --- B2
+        B1 --- B3
+    end
+    A1 <== "bridge: topics and messages" ==> B1
+```
+
+- **Separate clusters.** `BROKER_HELLO` and heartbeats carry the `clusterId`. Raft messages arriving over a bridge are dropped, so one cluster cannot change the other's leader.
+- **Leader to leader.** In the interactive launcher, only a leader can run `bridge`. If the bridge reaches a follower, that follower redirects the caller to its leader.
+- **Shared knowledge.** The leader replicates the other cluster's members with `BRIDGE_INFO`, so a new leader or a restarted broker knows whom to contact.
+- **Automatic reconnection.** If a leader crashes, the bridge is rebuilt between the current leaders. Only the cluster with the lower `clusterId` dials, which avoids two connections at once. It tries every 2s for 30 attempts, then every 30s until it succeeds.
+- **Several clusters.** A cluster can have bridges to more than one cluster, and each one reconnects on its own.
+
+To create a bridge, see [Interactive launcher](#interactive-launcher).
+
+---
+
 ## Project structure
 
 ```text
@@ -256,9 +315,11 @@ src/main/java/it/polimi/pubsub/
 │   ├── Client.java                 # Publisher + Subscriber, auto-reconnect
 │   ├── Publisher.java · Subscriber.java
 │   └── ClientPendingMessage.java
+├── demos/                          # InteractiveLauncher · AutomatedClient
 ├── messages/                       # Message and client messages
 │   └── brokerMessages/             # Broker-to-Broker and Raft messages
-└── network/                        # TcpConnection · MessageSerializer
+├── network/                        # TcpConnection · MessageSerializer
+└── utils/                          # ConsoleAppender
 ```
 
 ---
@@ -297,9 +358,34 @@ java -cp app.jar it.polimi.pubsub.Main \
 | `create` | Creates a new cluster; the broker becomes leader at term 1 |
 | `join host port` | Joins an existing cluster by contacting a peer |
 
+By default, the leader advertises the first private IPv4 address of the machine. `-Dbroker.advertisedHost=<ip>`, placed before `-cp`, changes it.
+
+### Interactive launcher
+
+Starts a broker, a publisher or a subscriber from the terminal:
+
+```bash
+java -cp target/fault-tolerant-pubsub-1.0-SNAPSHOT.jar it.polimi.pubsub.demos.InteractiveLauncher
+```
+
+| Broker command | Meaning |
+|---|---|
+| `create` | Creates a new cluster |
+| `join <ip> <brokerPort>` | Joins an existing cluster |
+| `bridge <ip> <brokerPort>` | Connects this cluster to another one (leader only) |
+| `crash` | Simulates a crash |
+| `resurrect <ip> <brokerPort>` | Brings the broker back and rejoins through a peer |
+
+Example with two clusters on one machine: run `create` on `a1` (broker port `8090`) and on `b1` (broker port `8093`), then on `a1` run:
+
+```text
+bridge localhost 8093
+```
+
 ### Three-node cluster with Docker
 
 ```bash
+mvn clean package
 docker compose up --build
 ```
 
@@ -326,6 +412,8 @@ pub.publish("SystemStatus", "hello".getBytes());
 
 You do not need to know who the leader is: if contacting a follower, the client receives a `REDIRECT_TO_LEADER`, closes the socket, and reconnects to the leader. If the target does not respond, it falls back to the bootstrap broker.
 
+A client can also receive a list of brokers (`new Client(id, List.of(new Client.Address(host, port), ...))`). If one broker cannot be reached after 3 attempts, it tries the next one.
+
 ---
 
 ## Chaos testing with `tc netem`
@@ -340,7 +428,7 @@ docker exec broker1 tc qdisc replace dev eth0 root netem loss 100%
 docker exec broker1 tc qdisc del dev eth0 root
 ```
 
-The complete scenario can be found in [`EmulationClientTest`](src/main/java/it/polimi/pubsub/EmulationClientTest.java):
+The complete scenario can be found in [`EmulationClientTest`](src/test/java/it/polimi/pubsub/demos/EmulationClientTest.java):
 
 | Time | What happens |
 |---|---|
@@ -354,6 +442,29 @@ To simulate a "clean" in-process crash, you can also use `Broker.crash()` and `B
 
 ---
 
+## Automated tests
+
+```bash
+mvn clean test
+```
+
+On a JDK newer than 21, the mock-based tests may need an extra option:
+
+```bash
+mvn clean test -DargLine=-Dnet.bytebuddy.experimental=true
+```
+
+| Test | What it checks |
+|---|---|
+| `BridgeFailoverIntegrationTest` | Bridge redirect to the leader and reconnection after a leader crash (two 3-broker clusters) |
+| `ClusterIntegrationTest`, `SnapshotIntegrationTest` | Cluster formation, routing, snapshots and recovery with real brokers |
+| `BrokerRecoveryTest` | Recent unsubscribe times are rebuilt after a restart |
+| `ClientUnsubscribeTest`, `PubSubRouterTest` | Unsubscribe order and grace window |
+
+The integration tests use local ports, so stop Docker Compose first. The network tests in `scripts/` need Docker, the `docker-compose` command and Bash: `bash scripts/run_all_tests.sh`.
+
+---
+
 ## Main parameters
 
 | Parameter | Value | Where |
@@ -363,9 +474,13 @@ To simulate a "clean" in-process crash, you can also use `Broker.crash()` and `B
 | Election timeout | random 6–12s | `Raft` |
 | ACK timeout | 5s | `Broker`, `Client` |
 | Retry interval | 2s | `Broker`, `Client` |
-| Deduplication cache | 10,000 entries / 2 min | `Broker`, `PubSubRouter` |
+| Deduplication cache | 10,000 entries / 2 min | `PubSubRouter` |
 | Snapshot threshold | 5 MB (checked every 50 msgs) | `Broker` |
-| Client reconnect attempts | 10 | `Client` |
+| Client reconnect attempts | 30 | `Client` |
+| Unsubscribe grace window | 30s | `UnsubscribeMessage` |
+| Clock difference margin | 500 ms | `UnsubscribeMessage` |
+| Bridge reconnection | every 2s (30 attempts), then every 30s | `Broker` |
+| Broker connect timeout | 2s | `Broker` |
 
 > [!TIP]
 > Heartbeat (3s) ≪ election timeout (6–12s) is the correct ratio for Raft. If you increase network latency (e.g., nodes in different geographic locations), raise both values accordingly.
@@ -376,23 +491,22 @@ To simulate a "clean" in-process crash, you can also use `Broker.crash()` and `B
 
 This project started as a university assignment; these are the open issues, ordered by priority.
 
-**Raft Correctness**
-- [ ] `LeaderState` needs to handle `APPEND_ENTRY` (step-down of the old leader after a partition).
-- [ ] Heartbeats should distinguish between *connection liveness* and *leader authority* (`leaderHeartbeat` flag), so a follower doesn't propagate someone else's belief about who the leader is.
-- [ ] `handleRequestVote` should not record the **candidate** as leader (`becomeFollower(term, null)`).
-- [ ] `leaderClientPort` needs to be propagated when discovering a new leader via heartbeat/election, otherwise the redirect fails with *"leader address unknown"*.
-
 **Persistence and Recovery**
-- [ ] `BROKER_PUBLISH` and `BROKER_SUBSCRIBE` are not restored by `recoverState()`.
-- [ ] Subscriptions for a client that never returns remain in the `TopicSubscribersTable`, and the `AckTracker` keeps waiting for its ACKs indefinitely.
-- [ ] `WriteAheadLog.snapshot()` closes and reopens the writer: it must guarantee that it's never `null` during an `append()`.
+- [ ] Durable subscriptions for a client that never returns remain in the `TopicSubscribersTable`, and the `AckTracker` can keep waiting for its ACKs indefinitely.
+- [ ] Unsubscribe times are not included in snapshots.
+- [ ] If the leader crashes during the 30s grace window, other clusters are not told to stop sending that topic. This only causes extra traffic.
 
 **Network and Deployment**
-- [ ] The leader publishes its own address as `"localhost"` (`becomeLeader`, `JoinClusterAck`): this works with Docker's published ports on the host, but not in a real multi-machine deployment.
-- [ ] Redirecting to a follower who doesn't yet know the leader drops the request: the client should retry on another broker.
+- [ ] Followers redirect clients to the leader address they see inside the cluster. Clients outside that private network (e.g. a PC connecting to a cloud VM) may not be able to reach it.
+- [ ] Running `create` again on a restarted broker can create a second cluster with a new `clusterId`. The same can happen when the Docker broker that uses `create` restarts.
+- [ ] Redirecting through a follower who doesn't yet know the leader drops the request; the client's own retry has to recover it.
+- [ ] Connections have no authentication or encryption: do not expose the ports to the internet.
+- [ ] The grace window compares the clocks of different machines, so differences above 500 ms can give the wrong result.
 
-**Cluster Federation**
-- [ ] **Not supported.** Calling `joinCluster()` *merges* brokers into a single Raft cluster. `connectToPeer()` alone creates a routing-only link, but the topology isn't replicated in the cluster, it won't reconnect after a crash, and the handshake doesn't validate the `clusterId`. A true federation would require an explicit *bridge/gateway* role.
+**Bridges**
+- [ ] Messages sent to the other cluster while a bridge is down can be lost, and `AckTracker` entries for the lost broker are not removed.
+- [ ] In chains of 3+ clusters, routes through a crashed broker may remain.
+- [ ] If the leader of the cluster that should dial crashes right after creating the bridge, before `BRIDGE_INFO` is committed, nobody reconnects it.
 
 ---
 
