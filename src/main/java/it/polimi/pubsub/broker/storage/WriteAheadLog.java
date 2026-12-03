@@ -19,7 +19,7 @@ public class WriteAheadLog {
 
     private final File logFile;
     private final MessageSerializer serializer;
-    private BufferedWriter writer;
+    private BufferedWriter writer; // null while closed
 
     private final File metadataFile;
     private final ObjectMapper metadataMapper;
@@ -45,6 +45,8 @@ public class WriteAheadLog {
     }
 
     public synchronized void append(Message message) throws Exception {
+        if (writer == null) throw new IOException("WAL is closed");
+
         String jsonPayload = serializer.serialize(message);
         writer.write(jsonPayload);
         writer.newLine();
@@ -78,10 +80,21 @@ public class WriteAheadLog {
     public synchronized void close() throws IOException {
         if(writer != null) {
             writer.close();
+            writer = null;
+        }
+    }
+
+    // Opens again a WAL that was closed, without losing what it already contains
+    public synchronized void reopen() throws IOException {
+        if (writer == null) {
+            writer = new BufferedWriter(new FileWriter(logFile, true));
         }
     }
 
     public synchronized void snapshot(List<Message> consolidatedState) throws Exception {
+        // Otherwise a snapshot running during a crash would open the file again
+        if (writer == null) throw new IOException("WAL is closed");
+
         File tempFile = new File(logFile.getAbsolutePath() + ".tmp");
 
         try (BufferedWriter tempWriter = new BufferedWriter(new FileWriter(tempFile))) {

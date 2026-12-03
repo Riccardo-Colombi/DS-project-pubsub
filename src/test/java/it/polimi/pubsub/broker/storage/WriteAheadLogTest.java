@@ -7,6 +7,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
 import java.io.FileWriter;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
 
@@ -60,5 +61,24 @@ public class WriteAheadLogTest {
         assertEquals(msg2.getMessageId(), recovered.get(1).getMessageId());
 
         walRecovery.close();
+    }
+
+    @Test
+    public void testClosedLogRejectsWritesUntilReopened() throws Exception {
+        WriteAheadLog wal = new WriteAheadLog(tempDir.resolve("wal_closed.log").toString());
+        PublishMessage msg1 = new PublishMessage("pub1", 1, System.currentTimeMillis(), "TopicA", "Data1".getBytes());
+        PublishMessage msg2 = new PublishMessage("pub1", 2, System.currentTimeMillis(), "TopicA", "Data2".getBytes());
+
+        wal.append(msg1);
+        wal.close();
+        wal.close(); // closing twice is fine
+        assertThrows(IOException.class, () -> wal.append(msg2));
+        assertThrows(IOException.class, () -> wal.snapshot(List.of(msg2)));
+
+        wal.reopen();
+        wal.append(msg2);
+        assertEquals(List.of(msg1.getMessageId(), msg2.getMessageId()),
+                wal.recover().stream().map(Message::getMessageId).toList());
+        wal.close();
     }
 }

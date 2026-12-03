@@ -265,6 +265,7 @@ public class Broker {
             switch (msg.getType()) {
                 case SUBSCRIBE:
                     SubscribeMessage sub = (SubscribeMessage) msg;
+                    topicSubscribersTable.clearUnsubscribe(sub.getTopic(), sub.getSenderId());
                     // Preserve the durable flag stored in the snapshot
                     topicSubscribersTable.addClientSubscription(sub.getTopic(), sub.getSenderId(), sub.isDurable());
 
@@ -275,7 +276,7 @@ public class Broker {
                     break;
 
                 case UNSUBSCRIBE:
-                    topicSubscribersTable.removeClientSubscription(((UnsubscribeMessage) msg).getTopic(), msg.getSenderId());
+                    pubSubRouter.applyToLocalState(msg); // also restores the grace record
                     break;
 
                 case PUBLISH:
@@ -1310,6 +1311,11 @@ public class Broker {
         catch (IOException e) {
 
         }
+        try {
+            wal.close();
+        } catch (IOException e) {
+            ConsoleAppender.asyncMessage(String.format("[Broker %s] [ERROR] Failed to close the WAL: %s", BROKER_ID, e.getMessage()));
+        }
     }
 
     public void resurrect(String peerHost, int peerBrokerPort) throws Exception {
@@ -1320,6 +1326,7 @@ public class Broker {
 
         ConsoleAppender.asyncMessage(String.format("[Broker %s] RESURRECTING. Coming back online...", BROKER_ID));
 
+        wal.reopen();
         crashed = false;
         raftEngine.reset();
         executor.submit(this::runClientListener);
